@@ -332,83 +332,62 @@ class StreamingOrchestrator:
             message_dicts = await context.get_messages_for_request(provider=provider)
             message_dicts = list(message_dicts)  # Convert to list for modification
 
-            # Append ephemeral injection if present (temporary, not stored)
+            # Consolidate every ephemeral injection for this request into ONE
+            # single trailing message (temporary, never stored in history).
+            #
+            # FORK NOTE (prompt-cache fix, kata amplifier-bundle-joi#9v3w):
+            # Upstream applied ephemeral injections in two ways: (1) concatenating
+            # the injection text into the *stored* last tool-result message's
+            # content, which mutates the exact message the provider places its
+            # cache breakpoint on, and (2) appending each injection as its own new
+            # trailing message, leaving multiple volatile messages after stable
+            # history. Both defeat Anthropic prompt caching, which requires a
+            # stable message-list prefix across requests and needs exactly one
+            # volatile ephemeral message following stored history (see the
+            # companion fix in modules/provider-anthropic, which marks the last
+            # two messages with cache_control on that assumption).
+            #
+            # Fix: gather every ephemeral injection for this iteration - the
+            # current provider:request hook result plus anything queued from
+            # prompt:submit / tool:post - and join their text into exactly one
+            # new message appended after stored history. Stored messages
+            # (including a trailing tool-result message) are never mutated.
+            ephemeral_parts: list[str] = []
+            ephemeral_role: str = "system"
+            _ephemeral_role_set = False
+
             if (
                 result.action == "inject_context"
                 and result.ephemeral
                 and result.context_injection
             ):
-                # Check if we should append to last tool result
-                if result.append_to_last_tool_result and len(message_dicts) > 0:
-                    last_msg = message_dicts[-1]
-                    # Append to last message if it's a tool result
-                    if last_msg.get("role") == "tool":
-                        # Append to existing content
-                        original_content = last_msg.get("content", "")
-                        message_dicts[-1] = {
-                            **last_msg,
-                            "content": f"{original_content}\n\n{result.context_injection}",
-                        }
-                        logger.debug(
-                            "Appended ephemeral injection to last tool result message"
-                        )
-                    else:
-                        # Fall back to new message if last message isn't a tool result
-                        message_dicts.append(
-                            {
-                                "role": result.context_injection_role,
-                                "content": result.context_injection,
-                            }
-                        )
-                        logger.debug(
-                            f"Last message role is '{last_msg.get('role')}', not 'tool' - "
-                            "created new message for injection"
-                        )
-                else:
-                    # Default behavior: append as new message
-                    message_dicts.append(
-                        {
-                            "role": result.context_injection_role,
-                            "content": result.context_injection,
-                        }
-                    )
+                ephemeral_parts.append(result.context_injection)
+                ephemeral_role = result.context_injection_role
+                _ephemeral_role_set = True
 
-            # Apply pending ephemeral injections from tool:post hooks
             if self._pending_ephemeral_injections:
                 for injection in self._pending_ephemeral_injections:
-                    if (
-                        injection.get("append_to_last_tool_result")
-                        and len(message_dicts) > 0
-                    ):
-                        last_msg = message_dicts[-1]
-                        if last_msg.get("role") == "tool":
-                            original_content = last_msg.get("content", "")
-                            message_dicts[-1] = {
-                                **last_msg,
-                                "content": f"{original_content}\n\n{injection['content']}",
-                            }
-                            logger.debug(
-                                "Applied pending ephemeral injection to last tool result"
-                            )
-                        else:
-                            message_dicts.append(
-                                {
-                                    "role": injection["role"],
-                                    "content": injection["content"],
-                                }
-                            )
-                            logger.debug(
-                                "Last message not a tool result, created new message for injection"
-                            )
-                    else:
-                        message_dicts.append(
-                            {"role": injection["role"], "content": injection["content"]}
-                        )
-                        logger.debug(
-                            "Applied pending ephemeral injection as new message"
-                        )
+                    content = injection.get("content")
+                    if not content:
+                        continue
+                    ephemeral_parts.append(content)
+                    if not _ephemeral_role_set:
+                        ephemeral_role = injection.get("role", ephemeral_role)
+                        _ephemeral_role_set = True
                 # Clear pending injections after applying
                 self._pending_ephemeral_injections = []
+
+            if ephemeral_parts:
+                message_dicts.append(
+                    {
+                        "role": ephemeral_role,
+                        "content": "\n\n".join(ephemeral_parts),
+                    }
+                )
+                logger.debug(
+                    f"Applied {len(ephemeral_parts)} ephemeral injection(s) as a "
+                    "single consolidated trailing message"
+                )
 
             # Convert dicts to ChatRequest for provider
             messages_objects = [Message(**msg) for msg in message_dicts]
