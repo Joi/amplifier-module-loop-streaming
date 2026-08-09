@@ -39,6 +39,22 @@ from .steering import SteeringQueue
 logger = logging.getLogger(__name__)
 
 
+def _ephemeral_message(role: str, content: str) -> dict[str, Any]:
+    """Build a per-request ephemeral injected message.
+
+    Tagged via metadata={"ephemeral": True} so providers can exclude it from
+    prompt-cache breakpoint placement: the message never recurs across
+    requests, so a breakpoint on it (or any real message mutated by it) can
+    never re-hit. Ephemeral messages are never stored in context history, so
+    the tag never reaches transcripts.
+    """
+    return {
+        "role": role or "system",
+        "content": content,
+        "metadata": {"ephemeral": True},
+    }
+
+
 def _flatten_message_for_evaluator(msg: dict) -> str:
     """Render one stored (dict) message as plain text for the goal evaluator.
 
@@ -714,81 +730,43 @@ class StreamingOrchestrator:
             message_dicts = await context.get_messages_for_request(provider=provider)
             message_dicts = list(message_dicts)  # Convert to list for modification
 
-            # Append ephemeral injection if present (temporary, not stored)
+            # Append ephemeral injection if present (temporary, not stored).
+            #
+            # PROMPT-CACHE CONTRACT: every ephemeral injection is appended as a
+            # SEPARATE trailing message tagged metadata={"ephemeral": True}.
+            # Providers use the tag to keep prompt-cache breakpoints on the
+            # last REAL (in-history) message so the per-request ephemeral tail
+            # rides after the breakpoint as cheap uncached input instead of
+            # busting the cached conversation prefix on every request.
+            #
+            # append_to_last_tool_result used to string-concatenate the
+            # injection into the last tool-result message. That mutates the
+            # bytes of a real history message: the mutated form is cached this
+            # request, the clean form is sent next request, so the cache
+            # misses at that message every iteration. The injection now
+            # becomes a separate tagged message immediately after the tool
+            # results, preserving adjacency without the mutation.
             if (
                 result.action == "inject_context"
                 and result.ephemeral
                 and result.context_injection
             ):
-                # Check if we should append to last tool result
-                if result.append_to_last_tool_result and len(message_dicts) > 0:
-                    last_msg = message_dicts[-1]
-                    # Append to last message if it's a tool result
-                    if last_msg.get("role") == "tool":
-                        # Append to existing content
-                        original_content = last_msg.get("content", "")
-                        message_dicts[-1] = {
-                            **last_msg,
-                            "content": f"{original_content}\n\n{result.context_injection}",
-                        }
-                        logger.debug(
-                            "Appended ephemeral injection to last tool result message"
-                        )
-                    else:
-                        # Fall back to new message if last message isn't a tool result
-                        message_dicts.append(
-                            {
-                                "role": result.context_injection_role,
-                                "content": result.context_injection,
-                            }
-                        )
-                        logger.debug(
-                            f"Last message role is '{last_msg.get('role')}', not 'tool' - "
-                            "created new message for injection"
-                        )
-                else:
-                    # Default behavior: append as new message
-                    message_dicts.append(
-                        {
-                            "role": result.context_injection_role,
-                            "content": result.context_injection,
-                        }
+                message_dicts.append(
+                    _ephemeral_message(
+                        result.context_injection_role, result.context_injection
                     )
+                )
+                logger.debug("Appended ephemeral injection as tagged message")
 
-            # Apply pending ephemeral injections from tool:post hooks
+            # Apply pending ephemeral injections from prompt:submit / tool:post hooks
             if self._pending_ephemeral_injections:
                 for injection in self._pending_ephemeral_injections:
-                    if (
-                        injection.get("append_to_last_tool_result")
-                        and len(message_dicts) > 0
-                    ):
-                        last_msg = message_dicts[-1]
-                        if last_msg.get("role") == "tool":
-                            original_content = last_msg.get("content", "")
-                            message_dicts[-1] = {
-                                **last_msg,
-                                "content": f"{original_content}\n\n{injection['content']}",
-                            }
-                            logger.debug(
-                                "Applied pending ephemeral injection to last tool result"
-                            )
-                        else:
-                            message_dicts.append(
-                                {
-                                    "role": injection["role"],
-                                    "content": injection["content"],
-                                }
-                            )
-                            logger.debug(
-                                "Last message not a tool result, created new message for injection"
-                            )
-                    else:
-                        message_dicts.append(
-                            {"role": injection["role"], "content": injection["content"]}
-                        )
-                        logger.debug(
-                            "Applied pending ephemeral injection as new message"
-                        )
+                    message_dicts.append(
+                        _ephemeral_message(injection["role"], injection["content"])
+                    )
+                    logger.debug(
+                        "Applied pending ephemeral injection as tagged message"
+                    )
                 # Clear pending injections after applying
                 self._pending_ephemeral_injections = []
 
